@@ -1,0 +1,208 @@
+name: RepoMind CI — Integration & Verification
+
+on:
+  push:
+    branches: [main, phase4-production-prep, phase5-staging-prep]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  backend:
+    name: Backend Lint, Migrations, Unit & Live Postgres/Redis/Celery Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: repomind_test
+          POSTGRES_PASSWORD: repomind_test_password
+          POSTGRES_DB: repomind_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U repomind_test -d repomind_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+psycopg://repomind_test:repomind_test_password@localhost:5432/repomind_test
+      TEST_DATABASE_URL: postgresql+psycopg://repomind_test:repomind_test_password@localhost:5432/repomind_test
+      REDIS_URL: redis://localhost:6379/5
+      TEST_REDIS_URL: redis://localhost:6379/5
+      CELERY_BROKER_URL: redis://localhost:6379/6
+      CELERY_RESULT_BACKEND: redis://localhost:6379/7
+      JWT_SECRET_KEY: ci-only-ephemeral-jwt-secret-key-minimum-32-chars!!
+      REPO_WORKSPACE_DIR: /tmp/repomind-ci-repos
+      BM25_INDEX_DIR: /tmp/repomind-ci-bm25
+      REPOMIND_EMBEDDER_BACKEND: deterministic_test
+      REQUIRE_LIVE_INFRA: "1"
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (Node 24)
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff lint
+        working-directory: backend
+        run: ruff check .
+
+      - name: Verify Alembic migrations against PostgreSQL 16 + pgvector
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          alembic downgrade 0011_stage6_architecture_graph
+          alembic upgrade head
+
+      - name: Run full pytest suite (Stages 0-6 regressions)
+        working-directory: backend
+        run: pytest -v
+
+      - name: Verify live PostgreSQL 16, pgvector, Redis 7 & Celery worker integration (no skips allowed)
+        working-directory: backend
+        run: pytest tests/test_stage65_live_postgres_redis_celery.py tests/test_phase2_real_world_regressions.py -v
+
+  frontend:
+    name: Frontend Typecheck, Lint, Tests & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0 (Node 24)
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: ESLint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Frontend automated tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Next.js production build
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:8000
+        run: npm run build
+
+      - name: Playwright E2E tests (standalone server)
+        working-directory: frontend
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test
+
+  production-docker-validation:
+    name: Production Dockerfiles, Compose & Caddy Validation (No Publish)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (Node 24)
+
+      - name: Validate docker-compose.prod.yml interpolation (default prod + staging override)
+        run: |
+          cp .env.production.example .env.production
+          ./deploy/compose-prod.sh config
+          # 1. Verify default production mounts ./deploy/Caddyfile (long-form JSON output)
+          docker compose --env-file .env.production -f docker-compose.prod.yml config --format json \
+            | python3 -c '
+          import json, sys
+          cfg = json.load(sys.stdin)
+          vols = cfg["services"]["caddy"]["volumes"]
+          assert any(v.get("source", "").endswith("/deploy/Caddyfile") and v.get("target") == "/etc/caddy/Caddyfile" for v in vols), vols
+          print("Default prod Caddyfile mount verified:", vols[0]["source"])
+          '
+          # 2. Verify staging override mounts deploy/Caddyfile.staging.example and preserves bcrypt '$' at runtime
+          cat >> .env.production <<'EOF'
+          REPOMIND_CADDYFILE=./deploy/Caddyfile.staging.example
+          STAGING_BASIC_AUTH_USER=staging
+          STAGING_BASIC_AUTH_HASH=$$2a$$14$$abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUVWXYZ01234
+          EOF
+          docker compose --env-file .env.production -f docker-compose.prod.yml config --format json \
+            | python3 -c '
+          import json, sys
+          cfg = json.load(sys.stdin)
+          vols = cfg["services"]["caddy"]["volumes"]
+          assert any(v.get("source", "").endswith("/deploy/Caddyfile.staging.example") and v.get("target") == "/etc/caddy/Caddyfile" for v in vols), vols
+          print("Staging Caddyfile mount verified:", vols[0]["source"])
+          '
+          # 3. Verify the real Caddy container receives the exact uncorrupted bcrypt hash and validates
+          docker compose --env-file .env.production -f docker-compose.prod.yml run --rm --no-deps --entrypoint sh caddy -c '
+            test "$STAGING_BASIC_AUTH_USER" = "staging" &&
+            test "$STAGING_BASIC_AUTH_HASH" = '\''$2a$14$abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUVWXYZ01234'\'' &&
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile &&
+            echo "Staging Caddy runtime bcrypt hash and Caddyfile validated"
+          '
+          rm -f .env.production
+
+      - name: Validate deploy/Caddyfile and deploy/Caddyfile.staging.example syntax
+        run: |
+          docker run --rm \
+            -e REPOMIND_DOMAIN=repomind.example.com \
+            -e CADDY_ACME_EMAIL=ops@example.com \
+            -v "${PWD}/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.9-alpine \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run --rm \
+            -e REPOMIND_DOMAIN=staging.example.com \
+            -e CADDY_ACME_EMAIL=ops@example.com \
+            -e STAGING_BASIC_AUTH_USER=staging \
+            -e 'STAGING_BASIC_AUTH_HASH=$2a$14$abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUVWXYZ01234' \
+            -v "${PWD}/deploy/Caddyfile.staging.example:/etc/caddy/Caddyfile:ro" \
+            caddy:2.9-alpine \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Build production frontend image (Next.js standalone) and verify non-root runtime
+        run: |
+          docker build -f frontend/Dockerfile.prod -t repomind-frontend:ci-check ./frontend
+          docker run --rm --entrypoint sh repomind-frontend:ci-check -c '
+            test "$(id -u)" = "10001" &&
+            test -f /app/server.js &&
+            test -d /app/.next/static &&
+            test ! -d /app/node_modules/@playwright &&
+            test ! -d /app/node_modules/eslint &&
+            echo "Frontend prod image verified (non-root uid 10001, standalone server.js, no devDeps)"
+          '
+
+      - name: Build production backend image and verify non-root runtime, app import & Gitleaks v8.30.1
+        run: |
+          docker build -f backend/Dockerfile.prod -t repomind-backend:ci-check ./backend
+          docker run --rm --entrypoint sh repomind-backend:ci-check -c '
+            test "$(id -u)" = "10001" &&
+            python -c "import app.main" &&
+            gitleaks version | grep -q "8.30.1" &&
+            ! python -c "import pytest" 2>/dev/null &&
+            echo "Backend prod image verified (non-root uid 10001, app.main importable, Gitleaks 8.30.1, no devDeps)"
+          '
